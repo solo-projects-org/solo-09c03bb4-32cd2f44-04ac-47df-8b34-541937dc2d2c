@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left
+from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Decimal
 
@@ -17,6 +19,10 @@ from .models import (
     Certificate,
     DischargeRecord,
 )
+
+# Certificate lookups are chunked so a large batch never exceeds SQLite's
+# bound-parameter limit.
+_CERT_BENCH_CHUNK = 500
 
 
 def canonical_decimal(value: Decimal, scale: int) -> Decimal:
@@ -52,7 +58,7 @@ class CertificateSelection:
 def select_certificate(
     record: DischargeRecord, certificates: list[Certificate]
 ) -> CertificateSelection:
-    """Pick the certificate covering the whole discharge.
+    """Pick the certificate covering the whole discharge (reference form).
 
     Exactly one certificate number is reported per cycle.  When several active
     certificates cover the same discharge (overlapping validity windows), the
@@ -60,6 +66,9 @@ def select_certificate(
     tie-break.  This keeps an existing basis stable when a supplementary
     certificate is filed later; a revocation of the cited certificate is
     still surfaced separately by the validity check.
+
+    This linear scan is the correctness reference; batch preview resolves the
+    same rule through ``_select_for_bench`` in O((R + C) log C).
     """
 
     bench_certs = [c for c in certificates if c.bench_id == record.bench_id]
@@ -122,12 +131,19 @@ class CellEvaluation:
         baseline = self.baseline
         if baseline is None:
             return None
-        for q in self.qualifying:
-            if q.record.id == record_id:
-                return quantize_ratio(
-                    q.record.capacity_ah / baseline.record.capacity_ah
-                )
-        return None
+        qualifying = self.qualifying_by_id().get(record_id)
+        if qualifying is None:
+            return None
+        return quantize_ratio(
+            qualifying.record.capacity_ah / baseline.record.capacity_ah
+        )
+
+    def qualifying_by_id(self) -> dict[int, QualifyingCycle]:
+        cached = getattr(self, "_qualifying_by_id", None)
+        if cached is None or len(cached) != len(self.qualifying):
+            cached = {q.record.id: q for q in self.qualifying}
+            self._qualifying_by_id = cached
+        return cached
 
     def digest(self) -> str | None:
         """SHA-256 over the exact basis (record revisions + certificate numbers)."""
@@ -159,8 +175,205 @@ class CellEvaluation:
         return hashlib.sha256(encoded).hexdigest()
 
 
-def load_certificates(session: Session) -> list[Certificate]:
-    return list(session.scalars(select(Certificate).order_by(Certificate.id)))
+def load_certificates_for_benches(
+    session: Session, bench_ids: set[str] | list[str]
+) -> list[Certificate]:
+    """Load only certificates belonging to the benches in this batch.
+
+    Preview used to load every certificate in the database and then rescan that
+    list for every discharge, so unrelated benches cost time on every request.
+    The query is chunked to stay under SQLite's bound-parameter limit.
+    """
+
+    ordered = sorted(set(bench_ids))
+    certificates: list[Certificate] = []
+    for start in range(0, len(ordered), _CERT_BENCH_CHUNK):
+        chunk = ordered[start : start + _CERT_BENCH_CHUNK]
+        certificates.extend(
+            session.scalars(
+                select(Certificate)
+                .where(Certificate.bench_id.in_(chunk))
+                .order_by(Certificate.id)
+            )
+        )
+    return certificates
+
+
+class _FenwickMin:
+    """Prefix minimum over a Fenwick tree (1-based positions)."""
+
+    __slots__ = ("size", "tree")
+
+    def __init__(self, size: int):
+        self.size = size
+        self.tree: list[tuple | None] = [None] * (size + 1)
+
+    def update(self, position: int, key: tuple) -> None:
+        tree = self.tree
+        size = self.size
+        while position <= size:
+            current = tree[position]
+            if current is None or key < current:
+                tree[position] = key
+            position += position & -position
+
+    def query(self, position: int) -> tuple | None:
+        best = None
+        tree = self.tree
+        while position > 0:
+            current = tree[position]
+            if current is not None and (best is None or current < best):
+                best = current
+            position -= position & -position
+        return best
+
+
+class _FenwickCounts:
+    """Multiset of positions supporting prefix counts and order statistics.
+
+    ``select(k)`` returns the smallest position whose prefix count is at least
+    ``k``.  Used to jump straight to the next non-empty validity bucket, so
+    reporting revoked certificates costs O(log C) per reported bucket rather
+    than walking empty coordinate space.
+    """
+
+    __slots__ = ("size", "total", "tree")
+
+    def __init__(self, size: int):
+        self.size = size
+        self.tree = [0] * (size + 1)
+        self.total = 0
+
+    def add(self, position: int) -> None:
+        self.total += 1
+        tree = self.tree
+        size = self.size
+        while position <= size:
+            tree[position] += 1
+            position += position & -position
+
+    def prefix(self, position: int) -> int:
+        total = 0
+        tree = self.tree
+        while position > 0:
+            total += tree[position]
+            position -= position & -position
+        return total
+
+    def select(self, rank: int) -> int:
+        position = 0
+        step = 1 << (self.size.bit_length() - 1)
+        tree = self.tree
+        size = self.size
+        while step:
+            nxt = position + step
+            if nxt <= size and tree[nxt] < rank:
+                position = nxt
+                rank -= tree[nxt]
+            step >>= 1
+        return position + 1
+
+
+def _select_for_bench(
+    records: list[DischargeRecord], certificates: list[Certificate]
+) -> dict[int, CertificateSelection]:
+    """Resolve one certificate decision per discharge on a single bench.
+
+    Active coverage is a 2-D dominance query "valid_from <= started_at and
+    valid_to >= ended_at": sweep the discharges by start time, inserting each
+    active certificate once into a Fenwick tree keyed by descending valid_to and
+    holding the minimum (issued_at, id).  Each selection is therefore
+    O(log C).  Revoked certificates are only inspected for discharges with no
+    active cover, using a count Fenwick tree that jumps between non-empty
+    valid_to buckets; the numbers listed in the diagnostic are the only
+    per-report cost.  Overall O((R + C + K) log C) for this bench.
+    """
+
+    active = [cert for cert in certificates if cert.is_active]
+    revoked = [cert for cert in certificates if not cert.is_active]
+    any_active = bool(active)
+    selections: dict[int, CertificateSelection] = {}
+
+    if active and records:
+        active.sort(key=lambda cert: (cert.valid_from, cert.id))
+        valid_to_values = sorted({cert.valid_to for cert in active})
+        count = len(valid_to_values)
+        tree = _FenwickMin(count)
+        by_id = {cert.id: cert for cert in active}
+        cursor = 0
+        for record in sorted(records, key=lambda rec: (rec.started_at, rec.id)):
+            while (
+                cursor < len(active)
+                and active[cursor].valid_from <= record.started_at
+            ):
+                cert = active[cursor]
+                cursor += 1
+                # Position is reversed: the largest valid_to maps to 1.
+                position = count - bisect_left(valid_to_values, cert.valid_to)
+                tree.update(position, (cert.issued_at, cert.id))
+            first_covering = bisect_left(valid_to_values, record.ended_at)
+            if first_covering == count:
+                continue
+            best = tree.query(count - first_covering)
+            if best is not None:
+                selections[record.id] = CertificateSelection(
+                    by_id[best[1]], None, "covered by an active certificate"
+                )
+
+    pending = [record for record in records if record.id not in selections]
+    revoked_covering: dict[int, list[Certificate]] = {}
+    if revoked and pending:
+        revoked.sort(key=lambda cert: (cert.valid_from, cert.id))
+        valid_to_values = sorted({cert.valid_to for cert in revoked})
+        count = len(valid_to_values)
+        # Bucket 1..count corresponds to ascending valid_to; bucket contents
+        # are certificates sharing that exact valid_to.
+        buckets: list[list[Certificate]] = [[] for _ in range(count + 1)]
+        counts = _FenwickCounts(count)
+        cursor = 0
+        for record in sorted(pending, key=lambda rec: (rec.started_at, rec.id)):
+            while (
+                cursor < len(revoked)
+                and revoked[cursor].valid_from <= record.started_at
+            ):
+                cert = revoked[cursor]
+                cursor += 1
+                position = bisect_left(valid_to_values, cert.valid_to) + 1
+                buckets[position].append(cert)
+                counts.add(position)
+            # Everything inserted with valid_to < ended_at is disqualified.
+            rank = counts.prefix(bisect_left(valid_to_values, record.ended_at))
+            found: list[Certificate] = []
+            while rank < counts.total:
+                position = counts.select(rank + 1)
+                found.extend(buckets[position])
+                rank += len(buckets[position])
+            if found:
+                revoked_covering[record.id] = found
+
+    for record in pending:
+        found = revoked_covering.get(record.id)
+        if found:
+            numbers = ", ".join(sorted(cert.certificate_no for cert in found))
+            selections[record.id] = CertificateSelection(
+                None,
+                "certificate_revoked",
+                f"the certificate(s) covering the discharge were revoked: {numbers}",
+            )
+        elif not any_active:
+            selections[record.id] = CertificateSelection(
+                None,
+                "no_active_certificate",
+                f"bench {record.bench_id!r} has no active certificate",
+            )
+        else:
+            selections[record.id] = CertificateSelection(
+                None,
+                "certificate_does_not_cover_full_discharge",
+                f"no single active certificate for bench {record.bench_id!r} covers "
+                f"the whole discharge [{record.started_at.isoformat()}, {record.ended_at.isoformat()}]",
+            )
+    return selections
 
 
 def current_records(
@@ -185,7 +398,7 @@ def current_records(
 
 def evaluate_cell(
     cell_records: list[DischargeRecord],
-    certificates: list[Certificate],
+    selections: dict[int, CertificateSelection],
     temperature_c: Decimal,
     c_rate: Decimal,
     cell_id: str,
@@ -194,7 +407,7 @@ def evaluate_cell(
         cell_id=cell_id, temperature_c=temperature_c, c_rate=c_rate
     )
     for record in sorted(cell_records, key=lambda r: r.cycle_index):
-        selection = select_certificate(record, certificates)
+        selection = selections[record.id]
         if selection.certificate is not None:
             evaluation.qualifying.append(
                 QualifyingCycle(record=record, certificate=selection.certificate)
@@ -210,23 +423,61 @@ def evaluate_cell(
     return evaluation
 
 
+def select_certificates_for_records(
+    records: list[DischargeRecord],
+    certificates_by_bench: dict[str, list[Certificate]],
+) -> dict[int, CertificateSelection]:
+    """Resolve certificate selection for a batch, one sweep per bench."""
+
+    records_by_bench: dict[str, list[DischargeRecord]] = defaultdict(list)
+    for record in records:
+        records_by_bench[record.bench_id].append(record)
+    selections: dict[int, CertificateSelection] = {}
+    for bench_id, bench_records in records_by_bench.items():
+        selections.update(
+            _select_for_bench(
+                bench_records, certificates_by_bench.get(bench_id, [])
+            )
+        )
+    return selections
+
+
+def group_certificates_by_bench(
+    certificates: list[Certificate],
+) -> dict[str, list[Certificate]]:
+    grouped: dict[str, list[Certificate]] = defaultdict(list)
+    for certificate in certificates:
+        grouped[certificate.bench_id].append(certificate)
+    return grouped
+
+
 def evaluate_condition(
     session: Session,
     temperature_c: Decimal,
     c_rate: Decimal,
     cell_id: str | None = None,
 ) -> dict[str, CellEvaluation]:
-    """Evaluate every requested cell with a current record at the condition."""
+    """Evaluate every requested cell with a current record at the condition.
+
+    Only certificates for benches that actually appear in this batch are read;
+    each bench is then resolved with a single sweep rather than rescanning all
+    certificates per discharge.
+    """
 
     records = current_records(session, temperature_c, c_rate, cell_id=cell_id)
-    certificates = load_certificates(session)
+    certificates = group_certificates_by_bench(
+        load_certificates_for_benches(session, {record.bench_id for record in records})
+    )
+    selections = select_certificates_for_records(records, certificates)
     per_cell: dict[str, list[DischargeRecord]] = {}
     for record in records:
         per_cell.setdefault(record.cell_id, []).append(record)
     return {
         current_cell: evaluate_cell(
-            cell_records, certificates, temperature_c, c_rate, current_cell
+            cell_records, selections, temperature_c, c_rate, current_cell
         )
+        # Evaluation order matters for the digest, not for display only:
+        # cells are reported sorted by id, as before.
         for current_cell, cell_records in sorted(per_cell.items())
     }
 
@@ -237,5 +488,8 @@ def evaluate_cell_now(
     """Re-evaluate one cell against current database state."""
 
     records = current_records(session, temperature_c, c_rate, cell_id=cell_id)
-    certificates = load_certificates(session)
-    return evaluate_cell(records, certificates, temperature_c, c_rate, cell_id)
+    certificates = group_certificates_by_bench(
+        load_certificates_for_benches(session, {record.bench_id for record in records})
+    )
+    selections = select_certificates_for_records(records, certificates)
+    return evaluate_cell(records, selections, temperature_c, c_rate, cell_id)

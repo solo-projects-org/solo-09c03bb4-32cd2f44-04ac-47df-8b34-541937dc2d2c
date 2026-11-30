@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.db import get_session
@@ -15,8 +15,18 @@ from app.models import Base
 @pytest.fixture()
 def session_factory(tmp_path):
     engine = create_engine(
-        f"sqlite:///{tmp_path / 'test.db'}", connect_args={"check_same_thread": False}
+        f"sqlite:///{tmp_path / 'test.db'}",
+        connect_args={"check_same_thread": False, "timeout": 5},
     )
+
+    @event.listens_for(engine, "connect")
+    def _wal(dbapi_connection, _record):
+        # Match production: WAL lets a preview hold its read snapshot while
+        # another connection files, corrects, supplements or revokes.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.close()
+
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
     yield factory

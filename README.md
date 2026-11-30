@@ -24,6 +24,17 @@ revoked. Overlapping active certificates are resolved deterministically to the
 earliest-issued one, so filing a supplementary certificate does not disturb an
 already-signed basis.
 
+**Preview reads.** `POST /curves/preview` reads discharges and certificates
+from one pinned database snapshot: records may be filed or corrected and
+certificates supplied or revoked while it runs, but the whole response reflects
+the state committed when the request started. Certificates are only read for
+the benches that appear in the batch, and each bench is resolved with one sweep
+— `O((R + C + K) log(R + C + 1))` per bench, where `R` is that bench's
+discharges in the batch, `C` its certificates and `K` the revoked certificate
+numbers listed in its diagnostics. The digest covers only the basis, so a write
+that does not touch a used record or certificate leaves it unchanged and it can
+still be used to sign.
+
 **Curve.** For each cell the qualifying cycle with the smallest cycle index is
 the baseline; every point carries `capacity_ah`, `capacity_ratio` (exact decimal,
 12 places), its record id + revision and the certificate number used.
@@ -46,13 +57,16 @@ The signed values themselves never change.
 
 ```
 app/models.py      ORM: append-only record revisions, certificates, signed curves
-app/core.py        eligibility rules, ratio + basis digest
+app/core.py        eligibility rules, per-bench certificate sweep, digest
 app/services.py    record/certificate writes, conflict errors
+app/db.py          engine, request session, pinned read snapshot
 app/signing.py     preview, signing, post-signing validity checks
 app/schemas.py     Pydantic request/response models
 app/main.py        FastAPI routes
-tests/             pytest suite (41 tests) against an isolated SQLite DB
-examples/demo.sh   runnable end-to-end request sequence
+tests/             pytest suite against an isolated SQLite DB (WAL, as in prod)
+examples/demo.sh          end-to-end request sequence
+examples/demo_preview.sh  preview under concurrent writes; needs jq
+examples/seed_preview_demo.py  bulk data for demo_preview.sh
 ```
 
 ## Run
@@ -84,6 +98,34 @@ signing, previews, signs, re-fetches by version, shows an unrelated record not
 affecting validity, corrects a used cycle (curve becomes stale), shows the
 `409 basis_changed` on the old digest, re-signs version 2, and revokes the
 certificate.
+
+### Preview under concurrent writes
+
+`examples/demo_preview.sh` seeds a ~15k-discharge batch plus 10k certificates on
+unrelated benches, times a preview, then runs one preview while another
+connection corrects a record, files a supplementary certificate and revokes a
+certificate. It asserts:
+
+* all three writes committed inside the preview's request window;
+* the in-flight preview still shows the pre-write snapshot (old record
+  revision, the certificate that is being revoked still cited, the gap cell
+  still excluded);
+* the next preview sees all three changes;
+* the unchanged batch basis still signs with the digest just previewed, while
+  the stale digest for the changed cell is rejected.
+
+The demo is re-runnable (the seed resets its own scenario). Compose keeps the
+database inside the container, so run the seed there too:
+
+```bash
+docker compose up --build
+docker compose cp examples/seed_preview_demo.py api:/app/seed_preview_demo.py
+docker compose exec -T api python /app/seed_preview_demo.py
+BASE_URL=http://127.0.0.1:8000 ./examples/demo_preview.sh
+```
+
+(Locally without Docker, `DATABASE_URL=sqlite:///./data/lab.db
+./examples/demo_preview.sh` works if the server uses the same file.)
 
 ## Notes
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from .models import Base
 
@@ -62,3 +63,51 @@ def get_session():
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def read_snapshot(session: Session):
+    """Run a read-only batch against one pinned database snapshot.
+
+    SQLite starts a transaction lazily and only pins its snapshot at the first
+    actual read, so issuing several SELECTs does not by itself guarantee they
+    all see one committed state: a concurrent writer could commit in between.
+    ``BEGIN`` followed by a probe read pins the snapshot at that instant.  In
+    WAL mode — enabled at connect time for SQLite — readers and writers do not
+    block each other, so records may still be filed, corrected, supplemented
+    and revoked while a preview is in progress; the preview just keeps seeing
+    the state committed when it started.
+
+    Ending the transaction expires ORM objects loaded inside it, so they are
+    expunged first: callers keep detached instances whose loaded values are
+    exactly what the snapshot contained.  Preview models have no lazy
+    relationships, so a full evaluation loads every column it needs.
+
+    The SQLite path is the supported deployment.  On other engines the
+    transaction starts at the first statement and consistency follows that
+    backend's isolation level.
+    """
+
+    bind = session.get_bind()
+    if bind.dialect.name == "sqlite":
+        connection = session.connection()
+        dbapi_connection = connection.connection.dbapi_connection
+        if not dbapi_connection.in_transaction:
+            # Explicitly open the read transaction now; a later implicit BEGIN
+            # would pin a state that is no longer the one at preview start.
+            connection.exec_driver_sql("BEGIN")
+        connection.exec_driver_sql("SELECT 1")
+        try:
+            yield session
+        finally:
+            # Roll back rather than commit: this is a read-only snapshot.  Do
+            # not expire the caller's objects while ending it; they were
+            # loaded from this exact snapshot and reloading them afterwards
+            # could observe a newer commit on another connection.
+            session.expunge_all()
+            session.rollback()
+        return
+    try:
+        yield session
+    finally:
+        session.rollback()

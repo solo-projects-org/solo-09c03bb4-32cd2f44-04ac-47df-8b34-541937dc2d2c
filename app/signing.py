@@ -15,6 +15,7 @@ from .core import (
     quantize_condition,
     select_certificate,
 )
+from .db import read_snapshot
 from .models import (
     Certificate,
     DischargeRecord,
@@ -33,9 +34,21 @@ def build_preview(
     temperature_c: Decimal,
     c_rate: Decimal,
 ) -> tuple[Decimal, Decimal, list[CellEvaluation]]:
+    """Evaluate every cell for one condition against a single snapshot.
+
+    All discharge and certificate reads happen inside ``read_snapshot``; the
+    evaluations returned here were fully materialised before the transaction
+    ended, so records can be filed or corrected (and certificates supplied or
+    revoked) concurrently without half of one batch seeing a newer state than
+    the rest.  The caller therefore receives a coherent, signable basis from
+    one committed snapshot.
+    """
+
     t, c = quantize_condition(temperature_c, c_rate)
-    evaluations = evaluate_condition(session, t, c)
-    return t, c, [evaluations[k] for k in sorted(evaluations)]
+    with read_snapshot(session):
+        evaluations = evaluate_condition(session, t, c)
+        result = [evaluations[key] for key in sorted(evaluations)]
+    return t, c, result
 
 
 # ---------------------------------------------------------------------------
